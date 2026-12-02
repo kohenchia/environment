@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""herdr-ro: the read-only part of the herdr CLI, for a session whose sandbox cannot reach herdr's socket.
+
+    herdr-ro                                      everything at once, as one JSON object (below)
+    herdr-ro workspace list
+    herdr-ro tab list [--workspace <workspace_id>]
+    herdr-ro pane list [--workspace <workspace_id>]
+    herdr-ro agent list
+    herdr-ro config check
+    herdr-ro --version | -V | --help | -h
+    herdr-ro <group> --help | -h | help           any herdr group (`server`: --help only)
+    herdr-ro <one of the lists above> --help | -h
+
+It runs outside the sandbox through the sandbox's command allowlist, whose `exact_match` entry allows one exact
+command string. The entry for `~/.local/bin/herdr-ro` therefore covers only the bare command, which prints
+
+    {"workspaces": <workspace list>, "agents": <agent list>,
+     "tabs": {"<workspace_id>": <tab list --workspace it>}, "panes": {"<workspace_id>": <pane list --workspace it>}}
+
+(each value is herdr's JSON, or its text when it is not JSON, or {"exit": N, "stderr": ...} when the command
+failed; the exit status is 1 when any did). Each other form needs its own exact entry; help, `config check` and
+`--version` do not touch the socket and run inside the sandbox as plain `herdr` anyway.
+
+It trusts nothing it is given: each invocation must match one of the shapes above exactly, or it is refused with
+exit 2 and herdr never runs. herdr has no notification listing (`notification show` pops one up), so nothing of
+`notification` passes but its help.
+
+herdr runs with an argv array, never through a shell. The herdr it runs is the one next to the path it was called
+by, else the first of a fixed list of install locations: never one found on PATH, which the caller controls.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Every herdr group (`herdr --help`, herdr 0.9.5). Each prints its help for `--help`; all but `server` also for
+# `-h` and `help`. `herdr server` with an argument it ignores would start a headless server, so it gets only the
+# form that was seen to print help.
+GROUPS = (
+    "workspace", "worktree", "tab", "notification", "agent", "pane", "session", "integration",
+    "config", "channel", "machine", "server", "status", "api", "completion",
+)
+HELP_ONLY_LONG = {"server"}
+
+# The read-only commands: (group, command) -> whether it takes `--workspace <id>`.
+READ_ONLY = {
+    ("workspace", "list"): False,
+    ("tab", "list"): True,
+    ("pane", "list"): True,
+    ("agent", "list"): False,
+    ("config", "check"): False,
+}
+
+TOP_LEVEL = {"--version", "-V", "--help", "-h"}
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+INSTALL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "~/.local/bin", "/usr/bin")
+
+
+def allowed(args: list[str]) -> bool:
+    """Whether `herdr <args>` is one of the read-only shapes, matched exactly."""
+    if len(args) == 1:
+        return args[0] in TOP_LEVEL
+    if len(args) == 2 and args[0] in GROUPS:
+        if args[1] == "--help" or (args[0] not in HELP_ONLY_LONG and args[1] in ("-h", "help")):
+            return True
+    if len(args) < 2 or (args[0], args[1]) not in READ_ONLY:
+        return False
+    rest = args[2:]
+    if not rest:
+        return True
+    if rest in (["--help"], ["-h"]):
+        return True
+    takes_workspace = READ_ONLY[(args[0], args[1])]
+    return takes_workspace and len(rest) == 2 and rest[0] == "--workspace" and ID.fullmatch(rest[1]) is not None
+
+
+def herdr_binary() -> str:
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    dirs = [str(Path(sys.argv[0]).parent)] + [d.replace("~", home, 1) for d in INSTALL_DIRS]
+    for d in dirs:
+        p = os.path.join(d, "herdr")
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    sys.exit(f"herdr-ro: herdr is not installed in any of {', '.join(INSTALL_DIRS)}")
+
+
+def run(binary: str, *args: str) -> tuple[object, bool]:
+    """One read-only herdr command: its parsed output and whether it succeeded."""
+    try:
+        p = subprocess.run([binary, *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return {"exit": None, "stderr": "timed out after 30s"}, False
+    if p.returncode != 0:
+        return {"exit": p.returncode, "stderr": p.stderr.strip()}, False
+    try:
+        return json.loads(p.stdout), True
+    except ValueError:
+        return p.stdout, True
+
+
+def workspace_ids(listing: object) -> list[str]:
+    """Every workspace_id in `workspace list`'s output, in order, wherever its envelope puts them."""
+    found: list[str] = []
+
+    def walk(v: object) -> None:
+        if isinstance(v, dict):
+            w = v.get("workspace_id")
+            if isinstance(w, str) and ID.fullmatch(w) and w not in found:
+                found.append(w)
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(listing)
+    return found
+
+
+def snapshot(binary: str) -> int:
+    """Print every listing as one JSON object; 1 when any command failed."""
+    ok = True
+    out: dict[str, object] = {}
+    for key, cmd in (("workspaces", ("workspace", "list")), ("agents", ("agent", "list"))):
+        out[key], good = run(binary, *cmd)
+        ok = ok and good
+    for key, group in (("tabs", "tab"), ("panes", "pane")):
+        per: dict[str, object] = {}
+        for w in workspace_ids(out["workspaces"]):
+            per[w], good = run(binary, group, "list", "--workspace", w)
+            ok = ok and good
+        out[key] = per
+    json.dump(out, sys.stdout, indent=1)
+    sys.stdout.write("\n")
+    return 0 if ok else 1
+
+
+def main(args: list[str]) -> None:
+    if not args:
+        sys.exit(snapshot(herdr_binary()))
+    if not allowed(args):
+        sys.stderr.write(
+            f"herdr-ro: refused: `herdr {' '.join(args)}` is not one of the read-only commands it passes through.\n"
+            "Allowed: (no arguments: everything as JSON) | workspace list | tab list [--workspace ID] | "
+            "pane list [--workspace ID] | agent list | config check | --version | --help | <group> --help.\n"
+        )
+        sys.exit(2)
+    os.execv(herdr_binary(), ["herdr", *args])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

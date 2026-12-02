@@ -50,3 +50,22 @@ The layers are the same for every component. `Cmd` does things (new, close, rena
 `Cmd+Ctrl+K` / `J` run `herdr-space move up|down` over its socket.
 Missing in herdr: `Cmd+0` (last window), `Cmd+Shift+Space` (next layout), `Cmd+Shift+B` (the nested-tmux
 off-switch). Detach with `C-b q` or `C-b d`: everything keeps running.
+
+## `herdr-ro`: herdr, read-only, for a sandboxed session
+
+A session's sandbox cannot reach herdr's socket, so Stella cannot run `herdr workspace list` herself. `herdr-ro`
+(`bin/herdr-ro`, linked into `~/.local/bin` by `setup.sh`) runs only herdr's listings and refuses everything else
+(close, rename, create, send, focus, `api`, `notification show`, anything unknown) with exit 2, before herdr runs.
+Run bare, it prints every listing as one JSON object: `workspaces`, `agents`, and `tabs` and `panes` for each space.
+`herdr-ro workspace list`, `tab list [--workspace ID]`, `pane list [--workspace ID]`, `agent list`, `config check`,
+`--version` and each group's `--help` pass through unchanged. It never looks up `herdr` on `PATH`.
+
+The sandbox's `exact_match` allows one exact command string, so this one line covers the bare form, which is all a
+session needs. It is the machine owner's to add (Dashboard → Tools → Add, or the file), never a session's:
+
+```
+~/.local/bin/herdr-ro,exact_match,Read-only herdr for sandboxed sessions: bare herdr-ro prints every listing as JSON
+```
+
+Never make it a `contains_match`: that would let any command line containing the path run outside the sandbox.
+Tests: `python3 -m unittest tests.test_herdr_ro`.

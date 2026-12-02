@@ -18,7 +18,7 @@ Alacritty ── herdr (tw)
 | The `stella` agent | `claude/agents/stella.md` | `~/.claude/agents/stella.md` |
 | The leak gate | `githooks/pre-push` | `core.hooksPath` of this repo |
 | The guard around it | `claude/plugin/hooks/hooks.json` → `claude/bin/kc-hook` | the `kc@kc-local` plugin |
-| `cy`, `cy-follow`, `cag`, `stella`, `stella-check`, `kc-env`, `kc-keys`, `herdr-space`, `kc-new`, `kc-sessions` | `bin/` | `~/.local/bin/` |
+| `cy`, `cy-follow`, `cag`, `stella`, `stella-check`, `kc-env`, `kc-keys`, `herdr-space`, `herdr-ro`, `kc-new`, `kc-sessions` | `bin/` | `~/.local/bin/` |
 | The Stop hook that saves a window's crons | `claude/bin/cy-crons` | passed by `cy` in each window's `--settings` |
 
 `./setup.sh` links all of it and installs the plugin; re-run it after adding a skill or agent.

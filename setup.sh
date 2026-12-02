@@ -405,6 +405,9 @@ LINKS=(
     "bin/kc-env|$HOME/.local/bin/kc-env"
     "bin/kc-keys|$HOME/.local/bin/kc-keys"
     "bin/herdr-space|$HOME/.local/bin/herdr-space"
+    # `herdr-ro`: the read-only herdr commands, for a sandboxed session (Stella). Needs one allowlist entry, see
+    # docs/herdr.md.
+    "bin/herdr-ro|$HOME/.local/bin/herdr-ro"
     # `kc-new`: how a session, whose sandbox cannot start `claude` or reach herdr, starts another session in a
     # space. Needs one allowlist entry, see docs/claude-code.md.
     "bin/kc-new|$HOME/.local/bin/kc-new"
