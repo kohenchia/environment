@@ -688,9 +688,14 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
         raise ValueError(f"{name} has no space of its own: give the request a space")
     cwd = l.get("cwd") or ""
     if not cwd or not Path(cwd).is_dir():  # `cy -r` would run it in ~ and record ~ as its folder from then on
-        raise ValueError(f"{name}'s folder {cwd or '(none recorded)'} no longer exists (a removed worktree?): "
+        raise ValueError(f"{name} has no folder recorded: resume it by hand with `cy -r {l['id']}` in the folder it "
+                         f"belongs to" if not cwd else f"{name}'s folder {cwd} no longer exists (a removed worktree?): "
                          f"make it again, then resume")
     claim, keep = claim_resume(l["id"]), False
+    # The loop file, written only by the window's own loop (the follower's view on top of it in `launches()` names the
+    # old window's pane until it catches up), read before anything can start the session: a launch after this is new.
+    loop = lambda: c.read_json(c.loop_file(l["id"]), {})  # noqa: E731
+    before = loop().get("launched_pid")
     try:
         ended = l.get("ended_at")
         if l.get("status") == "interrupted" and ended and time.time() - ended < RESTORE_FOR:
@@ -715,14 +720,11 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
             if pf:
                 pf.unlink(missing_ok=True)  # no window will read it
             raise
-        # The loop file, written only by the window's own loop: the follower's view on top of it in `launches()` still
-        # names the old window's pane until it catches up.
-        loop = lambda: c.read_json(c.loop_file(l["id"]), {})  # noqa: E731
-        before = loop().get("launched_pid")
         now = c.wait_for(lambda: (lambda x: x if x.get("launched_pid") and x["launched_pid"] != before else None)(loop()),
                          float(os.environ.get("KC_NEW_START_WAIT", "20")))
         if now and now.get("pane") and now["pane"] != pane:  # another window won (herdr's restore, or a hand-run `cy -r`)
-            run("herdr", "pane", "close", pane)  # ours: its `cy` found the session live and gave up
+            if loop().get("pane") != pane and sessions().only_shell(sessions().process_info(pane)):
+                run("herdr", "pane", "close", pane)  # ours, its `cy` gone (it found the session live): only a shell left
             if pf:
                 pf.unlink(missing_ok=True)
             return back_elsewhere(name, l["id"], prompt, "another window brought it back first (herdr's restore?)")
@@ -773,8 +775,8 @@ def claim_resume(sid: str) -> Path:
             except FileNotFoundError:
                 continue
             if age < CLAIM_FOR:
-                raise ValueError(f"a resume of this session started {int(age)} s ago and its window has not started yet; "
-                                 f"look at that window instead of resuming it again")
+                raise ValueError(f"a resume of this session is under way (it started {int(age)} s ago); wait for its "
+                                 f"answer, or look at its window, instead of resuming it again")
             f.unlink(missing_ok=True)
     raise ValueError("could not claim the resume; retry")
 

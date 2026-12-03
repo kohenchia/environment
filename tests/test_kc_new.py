@@ -854,6 +854,16 @@ class Windows(unittest.TestCase):
             self.assertLess(time.time() - started, 8)  # a day-old interrupt waits for no restore
             self.assertIn("(a herdr restart had ended it)", p.stdout)
 
+    def test_a_launch_recorded_while_kc_new_opens_its_window_is_still_another_windows(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            sid = self.ended(w, "fg-probe-early")
+            self.take_lock_soon(w, sid, pane="w7:p77", on="herdr workspace create")  # before kc-new's window runs cy
+            self.request(w, caller, resume="fg-probe-early", space="probes", prompt="carry on")
+            p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "5"})
+            self.assertIn("another window brought it back first", p.stdout)
+            self.assertEqual(p.returncode, 1)
+
     def test_when_another_window_takes_the_session_first_kc_new_closes_its_own_and_says_the_prompt_was_not_sent(self):
         with World() as w:
             caller = w.job("caller", state="blocked", running=True)
@@ -888,7 +898,7 @@ class Windows(unittest.TestCase):
                                                       c.read_json(c.launch_file(orphan)))[0], "orphan")
             self.assertNotIn("bring it back with", json.dumps(self.result(d)))
 
-    def take_lock_soon(self, w, sid, pane=None):
+    def take_lock_soon(self, w, sid, pane=None, on="herdr pane run"):
         """A window's loop starting the session: once kc-new has opened its window, the lock is taken and the launch
         records its pid and pane: the pane kc-new opened, or `pane` for another window (herdr's restore)."""
         import fcntl
@@ -898,7 +908,8 @@ class Windows(unittest.TestCase):
         self.locks.append(f)
 
         def start():
-            opened = until(lambda: next((x.split()[3] for x in reversed(w.calls()) if x.startswith("herdr pane run")), None))
+            opened = until(lambda: next((x.split()[3] if x.startswith("herdr pane run") else "?" for x in reversed(w.calls())
+                                         if x.startswith(on)), None))
             c.write_json(c.loop_file(sid), dict(c.read_json(c.loop_file(sid)), launched_pid=4242,
                                                 pane=pane or opened))
             fcntl.flock(f, fcntl.LOCK_EX)
@@ -932,7 +943,8 @@ class Windows(unittest.TestCase):
             self.assertIn("WARNING: it has not started yet", self.run_kc_new(w).stdout)
             self.request(w, caller, resume="fg-probe-slow", space="probes")
             self.assertEqual(self.run_kc_new(w).returncode, 1)
-            self.assertTrue(self.result(d)["error"].startswith("a resume of this session started 0 s ago"), self.result(d))
+            self.assertTrue(self.result(d)["error"].startswith("a resume of this session is under way (it started 0 s ago)"),
+                            self.result(d))
             self.assertEqual(sum(f"-r {slow}" in r for r in self.runs(w)), 1)  # one window, not two
 
     def test_resume_refuses_a_session_whose_folder_is_gone_rather_than_run_it_in_home(self):
@@ -949,7 +961,7 @@ class Windows(unittest.TestCase):
             c.write_json(c.loop_file(none), {k: v for k, v in c.read_json(c.loop_file(none)).items() if k != "cwd"})
             self.request(w, caller, resume="fg-probe-nocwd")
             self.run_kc_new(w)
-            self.assertTrue(self.result(d)["error"].startswith("fg-probe-nocwd's folder (none recorded) no longer exists"))
+            self.assertTrue(self.result(d)["error"].startswith("fg-probe-nocwd has no folder recorded: resume it by hand"))
             self.assertEqual(self.runs(w), [])
 
     def test_a_branch_copy_resumes_while_its_parent_runs_and_a_later_conversation_names_the_parent(self):
