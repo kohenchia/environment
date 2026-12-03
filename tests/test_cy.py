@@ -294,6 +294,19 @@ class Loop(unittest.TestCase):
             self.assertNotEqual(argv[argv.index("--session-id") + 1], sid)
             self.assertEqual(len(w.loops()), 2)
 
+    def test_resume_by_id_finds_that_session_not_a_newer_branch_copy_that_lists_its_conversation(self):
+        with World() as w:
+            w.cy("-n", "probe-orig", env={"FAKE_CLAUDE_EXIT": "0"})
+            sid = w.loops()[0]["id"]
+            w.cy("-r", "probe-orig", "--branch", "probe-orig-copy", env={"FAKE_CLAUDE_EXIT": "0"})
+            kid = next(l for l in w.loops() if l["name"] == "probe-orig-copy")
+            self.assertIn(sid, kid["conversations"])  # a copy lists the conversation it was copied from
+            code, out, err = w.cy("-r", sid, env={"FAKE_CLAUDE_EXIT": "0"})
+            self.assertEqual(code, 0, err)
+            argv = w.argv()[-1]
+            self.assertEqual(argv[argv.index("-n") + 1], "probe-orig")
+            self.assertNotIn("--fork-session", argv)
+
     def test_unknown_name_and_bad_name_are_refused(self):
         with World() as w:
             self.assertEqual(w.cy("-r", "nobody")[0], 1)

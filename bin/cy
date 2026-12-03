@@ -25,8 +25,9 @@ Files, all under ~/.local/state/cy/:
 The token is the machine's business: `~/.config/cy/launch-env TOKEN KEY [PARENT]` prints the environment for it
 (KEY=VALUE lines, or -KEY to unset; `token=LABEL` names what it chose, and `pin=LABEL` says the session is pinned to it).
 TOKEN is `default` unless the session was started or restarted on a named token (`--token`, a restart's `token`); KEY is
-the session's key, so the hook keeps and reads the session's pin itself, at every launch; PARENT is the key a `--branch`
-copy came from. Without that hook the session runs with the shell's environment and its token is recorded as `none`.
+the session's key, so the hook keeps and reads the session's pin itself, at every launch; PARENT, on the first launch
+only, is the key a `--branch` copy came from, or the `--token-of` key (kc-new's asker) of a new or resumed session: the
+hook gives a session with no pin of its own that key's pin, if it has one. Without that hook the session runs with the shell's environment and its token is recorded as `none`.
 
 This file is also the shared library that `cy-follow` and `cag` load. Standard library only.
 """
@@ -939,12 +940,22 @@ class Loop:
 # ── resolving a session for -r ──────────────────────────────────────────────────────────────────────────────────
 
 
+def own_conversations(l: dict) -> list[str]:
+    """A launch's conversations without the one a --branch copy was copied from (a copy lists it first, before its own key),
+    so a conversation id names the session that had it, not every copy made of it."""
+    convs = list(l.get("conversations") or [])
+    return convs[1:] if convs and convs[0] != l.get("id") else convs
+
+
 def resolve(target: str) -> dict | None:
-    """A session by name, former name, first or later conversation id; then by a transcript's title or file name."""
-    for l in sorted(launches(), key=lambda x: x.get("started_at") or 0, reverse=True):
-        if target in (l.get("id"), l.get("name")) or target in (l.get("former_names") or []) \
-                or target in (l.get("conversations") or []):
-            return l
+    """A session by its key, then name, former name, first or later conversation id (newest first within each); then by a
+    transcript's title or file name. The key comes first: a --branch copy lists the conversation it was copied from."""
+    ls = sorted(launches(), key=lambda x: x.get("started_at") or 0, reverse=True)
+    for hit in (lambda l: target == l.get("id"), lambda l: target == l.get("name"),
+                lambda l: target in (l.get("former_names") or []), lambda l: target in own_conversations(l)):
+        found = next((l for l in ls if hit(l)), None)
+        if found:
+            return found
     by_id = sorted(PROJECTS.glob(f"*/{target}.jsonl"))
     if by_id:
         return {"id": target, "name": None, "conversations": [target], "cwd": None, "from_transcript": True}
@@ -1022,7 +1033,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--effort")
     ap.add_argument("--agent")
     ap.add_argument("--token", help="the token to bill (a pin); default: the machine's default")
-    ap.add_argument("--token-of", metavar="KEY", help="a new session bills what session KEY is pinned to (kc-new: the asker)")
+    ap.add_argument("--token-of", metavar="KEY", help="a new or resumed session with no pin of its own takes the pin of "
+                    "session KEY, if it has one (kc-new: the asker)")
     ap.add_argument("--prompt-file")
     ap.add_argument("prompt", nargs="*")
     a = ap.parse_args(argv)
@@ -1051,7 +1063,7 @@ def main(argv: list[str]) -> int:
                     "agent": a.agent or l.get("agent"), "mode": last_mode(recs), "prompt": prompt,
                     "prompt_file": a.prompt_file, "started_by": os.environ.get("CY_STARTED_BY") or l["id"]}
             return Loop(spec).run()
-        if held(l["id"]) or live_row(convs):
+        if held(l["id"]) or live_row(own_conversations(l) or [l["id"]]):  # a copy's parent may run: it is not the copy
             print(f"cy: {l.get('name') or a.resume} is live in {where(l)}", file=sys.stderr)
             return 1
         if l.get("status") == "retired":

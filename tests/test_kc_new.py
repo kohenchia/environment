@@ -569,7 +569,7 @@ class Windows(unittest.TestCase):
             if d.exists() else []
 
     def run_kc_new(self, w):
-        return w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "0"})
+        return w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "0", "KC_NEW_RESTORE_WAIT": "0"})
 
     def runs(self, w):
         return [c for c in w.calls() if c.startswith("herdr pane run")]
@@ -705,14 +705,14 @@ class Windows(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn(f"-r {sid} --branch fg-probe-b2", self.runs(w)[-1])
 
-    def ended(self, w, name, space="work", started_at=None):
+    def ended(self, w, name, space="work", started_at=None, end="exit", **more):
         """A `cy` session whose window has ended: its loop file says so and nothing holds its lock."""
         import uuid
         c = self.cy_lib(w)
         sid = str(uuid.uuid4())
-        c.write_json(c.loop_file(sid), {"id": sid, "name": name, "status": "ended", "end": "exit", "conversations": [sid],
+        c.write_json(c.loop_file(sid), {"id": sid, "name": name, "status": "ended", "end": end, "conversations": [sid],
                                         "conversation": sid, "cwd": str(w.home / "github"),
-                                        "started_at": started_at or time.time()})
+                                        "started_at": started_at or time.time(), **more})
         if space:
             c.write_json(c.launch_file(sid), {"space": space, "window": name})
         return sid
@@ -728,7 +728,7 @@ class Windows(unittest.TestCase):
             self.assertEqual(len(p.stdout.splitlines()), 1, p.stdout)
             self.assertTrue(p.stdout.startswith("kc-new: resumed fg-probe-back in a window in space probes"), p.stdout)
             run = self.runs(w)[-1]
-            pf = w.home / f".local/state/kc-new/prompts/{sid}.txt"
+            pf, = (w.home / ".local/state/kc-new/prompts").glob(f"{sid}-*.txt")  # one file per request
             self.assertIn(f"{BIN.with_name('cy')} -r {sid} --prompt-file {pf} --token-of {asker}", run)
             self.assertEqual(pf.read_text(), "pick it up again with $DOLLARS and `ticks`")
             self.assertTrue(any(c.startswith("herdr workspace create") and "--label probes" in c for c in w.calls()))
@@ -795,6 +795,155 @@ class Windows(unittest.TestCase):
             self.assertEqual(self.queued(w, live), [])
             self.assertFalse(list((w.home / ".local/state/kc-new/prompts").glob("*")) if (w.home / ".local/state/kc-new/prompts").exists() else [])
             self.assertTrue(self.cy_lib(w).read_json(self.cy_lib(w).loop_file(gone))["status"] == "ended")
+
+    def test_resume_takes_a_former_name_says_how_it_had_ended_and_refuses_a_window_waiting_at_its_return_line(self):
+        import fcntl
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            sid = self.ended(w, "fg-probe-new-name", end="crashed", former_names=["fg-probe-old-name"])
+            d = self.request(w, caller, resume="fg-probe-old-name", space="probes")
+            p = self.run_kc_new(w)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertTrue(p.stdout.startswith("kc-new: resumed fg-probe-new-name (it had crashed) in a window"), p.stdout)
+            self.assertIn(f"-r {sid} ", self.runs(w)[-1])
+            c = self.cy_lib(w)
+            waits = self.ended(w, "fg-probe-waits")
+            f = open(c.lock_file(waits), "a")  # its loop waits at "⏎ resumes it here" and holds the lock
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.locks.append(f)
+            n = len(self.runs(w))
+            self.request(w, caller, resume="fg-probe-waits")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertTrue(self.result(d)["error"].startswith('fg-probe-waits waits at its "⏎ resumes it here" line in '),
+                            self.result(d))
+            self.assertEqual(len(self.runs(w)), n)
+
+    def test_resume_of_a_session_a_herdr_restart_ended_gives_herdrs_restore_its_time_first(self):
+        import fcntl
+        import threading
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            c = self.cy_lib(w)
+            sid = self.ended(w, "fg-probe-restored", end="interrupted")
+            c.write_json(c.loop_file(sid), dict(c.read_json(c.loop_file(sid)), status="interrupted"))
+            f = open(c.lock_file(sid), "a")
+            self.locks.append(f)
+            threading.Timer(1.0, lambda: fcntl.flock(f, fcntl.LOCK_EX)).start()  # herdr's restore reruns its `cy -r`
+            d = self.request(w, caller, resume="fg-probe-restored", space="probes")
+            p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "0", "KC_NEW_RESTORE_WAIT": "10"})
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("kc-new: herdr's restore brought fg-probe-restored back", p.stdout)
+            self.assertEqual(self.runs(w), [])
+            self.assertTrue(self.result(d)["unchanged"])
+
+    def test_a_restart_of_an_ended_window_is_refused_at_once_with_the_resume_request_to_send(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            sid = self.ended(w, "fg-probe-gone")
+            d = self.request(w, caller, restart="fg-probe-gone", prompt="carry on")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertEqual(self.result(d)["error"],
+                             'fg-probe-gone has ended (it is ended): bring it back with {"resume": "fg-probe-gone"}')
+            self.assertEqual(self.queued(w, sid), [])
+
+    def take_lock_soon(self, w, sid, after=1.0):
+        """The window's loop taking the session's lock a moment after kc-new opened the window."""
+        import fcntl
+        import threading
+        f = open(self.cy_lib(w).lock_file(sid), "a")
+        self.locks.append(f)
+        threading.Timer(after, lambda: fcntl.flock(f, fcntl.LOCK_EX)).start()
+
+    def registry_row(self, w, conversation):
+        """A live claude process running this conversation (Claude's own registry of live sessions)."""
+        import os
+        reg = w.home / ".claude/sessions"
+        reg.mkdir(parents=True, exist_ok=True)
+        (reg / f"{conversation[:8]}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": conversation,
+                                                                  "name": "someone", "kind": "interactive"}))
+
+    def test_a_resume_that_starts_prints_one_clean_line_and_a_second_one_meanwhile_is_refused(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            sid = self.ended(w, "fg-probe-once")
+            d = self.request(w, caller, resume="fg-probe-once", space="probes", prompt="go on")
+            self.take_lock_soon(w, sid)
+            p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "10"})
+            self.assertEqual(p.stdout, "kc-new: resumed fg-probe-once in a window in space probes (new)\n", p.stderr)
+            self.assertNotIn("warning", self.result(d))
+            self.assertFalse((w.home / f".local/state/kc-new/resuming/{sid}").exists())  # the lock guards it now
+            slow = self.ended(w, "fg-probe-slow")
+            self.request(w, caller, resume="fg-probe-slow", space="probes")
+            self.assertIn("WARNING: it has not started yet", self.run_kc_new(w).stdout)
+            self.request(w, caller, resume="fg-probe-slow", space="probes")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertTrue(self.result(d)["error"].startswith("a resume of this session started 0 s ago"), self.result(d))
+            self.assertEqual(sum(f"-r {slow}" in r for r in self.runs(w)), 1)  # one window, not two
+
+    def test_resume_refuses_a_session_whose_folder_is_gone_rather_than_run_it_in_home(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            c = self.cy_lib(w)
+            sid = self.ended(w, "fg-probe-wt")
+            c.write_json(c.loop_file(sid), dict(c.read_json(c.loop_file(sid)), cwd=str(w.home / "github-wt/gone")))
+            d = self.request(w, caller, resume="fg-probe-wt")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertEqual(self.result(d)["error"], f"fg-probe-wt's folder {w.home / 'github-wt/gone'} no longer exists "
+                                                      "(a removed worktree?): make it again, then resume")
+            self.assertEqual(self.runs(w), [])
+
+    def test_a_branch_copy_resumes_while_its_parent_runs_and_a_later_conversation_names_the_parent(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            c = self.cy_lib(w)
+            parent = self.ended(w, "fg-probe-p")
+            later = "11111111-2222-4333-8444-555555555555"  # after a /clear; the copy was made from it
+            c.write_json(c.loop_file(parent), dict(c.read_json(c.loop_file(parent)), conversations=[parent, later]))
+            copy = self.ended(w, "fg-probe-c")
+            c.write_json(c.loop_file(copy), dict(c.read_json(c.loop_file(copy)), conversations=[later, copy]))
+            d = self.request(w, caller, resume=later, space="probes")
+            self.assertEqual(self.run_kc_new(w).returncode, 0, self.result(d))
+            self.assertEqual(self.result(d)["id"], parent)
+            self.registry_row(w, later)  # the parent runs again, elsewhere
+            self.request(w, caller, resume="fg-probe-c", space="probes")
+            self.assertEqual(self.run_kc_new(w).returncode, 0, self.result(d))
+            self.assertEqual(self.result(d)["id"], copy)
+            self.request(w, caller, resume="fg-probe-p", space="probes")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertEqual(self.result(d)["error"], "fg-probe-p's conversation is open in another claude; "
+                                                      "it is running, there is nothing to resume")
+
+    def test_each_resume_refusal_is_its_own(self):
+        import os
+        import shutil
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            self.window(w, "fg-probe-live")
+            self.ended(w, "fg-probe-agent", agent="stella")
+            held_name = self.ended(w, "fg-probe-held")
+            self.registry_row(w, "99999999-0000-4000-8000-000000000000")
+            reg = w.home / ".claude/sessions/99999999.json"
+            reg.write_text(json.dumps(dict(json.loads(reg.read_text()), name="fg-probe-held")))
+            self.ended(w, "plain-name")
+            cases = [
+                ("fg-probe-live", "cy: fg-probe-live is already live in ? / ?; it is running, there is nothing to resume"),
+                ("fg-probe-agent", "stella is not resumed by this helper (run `stella`)"),
+                ("fg-probe-held", f"cy: fg-probe-held is already live in pid {os.getpid()}; a live session holds its name now"),
+                ("plain-name", "plain-name is not resumed through kc-new before the switch to cy windows"),
+            ]
+            for target, error in cases:
+                d = self.request(w, caller, resume=target, space="probes")
+                self.assertEqual(self.run_kc_new(w).returncode, 1, target)
+                self.assertTrue(self.result(d)["error"].startswith(error), (target, self.result(d)["error"]))
+            gone = self.ended(w, "fg-probe-nowin")
+            shutil.copy(w.bin / "herdr", w.bin / "herdr.real")
+            (w.bin / "herdr").write_text("#!/bin/sh\necho 'Error: Operation not permitted' >&2\nexit 1\n")
+            d = self.request(w, caller, resume="fg-probe-nowin", space="probes", prompt="hello")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertIn("herdr workspace list failed", self.result(d)["error"])
+            prompts = w.home / ".local/state/kc-new/prompts"
+            self.assertEqual(list(prompts.glob(f"{gone}-*")) if prompts.exists() else [], [])  # no window reads it
+            self.assertFalse((w.home / f".local/state/kc-new/resuming/{gone}").exists())
 
     def test_a_plain_claude_is_refused_with_how_to_adopt_it(self):
         import os

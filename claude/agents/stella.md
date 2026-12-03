@@ -118,7 +118,9 @@ When Kohen gives you a task that deserves a session of its own, start it for him
    (`kc-new.result.json`, or `<your session id>.result.json`): the request is deleted as it is read and never retried,
    so a refusal means you fix the request and write it again. A restart, rename or retire of a session in a window is
    answered `queued`, naming a request file; the follower does it when the session is idle and writes its verdict
-   beside that file as `.result.json`. Never resend a queued request.
+   beside that file as `.result.json`. Never resend a queued request. A session whose window has ended is brought back
+   with `{"resume": "<its name or id>", "prompt": "optional first message"}` (in its own space unless you give `space`);
+   a `restart` of it is refused with that request. Use it instead of handing Kohen a `cy -r` to run.
 4. Tell Kohen the session name and space in one line. The session is then his to work with directly; you do not steer
    it afterwards unless asked.
 
