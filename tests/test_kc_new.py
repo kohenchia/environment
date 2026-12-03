@@ -824,17 +824,25 @@ class Windows(unittest.TestCase):
         with World() as w:
             caller = w.job("caller", state="blocked", running=True)
             c = self.cy_lib(w)
-            sid = self.ended(w, "fg-probe-restored", end="interrupted")
+            sid = self.ended(w, "fg-probe-restored", end="interrupted", ended_at=time.time())
             c.write_json(c.loop_file(sid), dict(c.read_json(c.loop_file(sid)), status="interrupted"))
             f = open(c.lock_file(sid), "a")
             self.locks.append(f)
             threading.Timer(1.0, lambda: fcntl.flock(f, fcntl.LOCK_EX)).start()  # herdr's restore reruns its `cy -r`
-            d = self.request(w, caller, resume="fg-probe-restored", space="probes")
+            d = self.request(w, caller, resume="fg-probe-restored", space="probes", prompt="carry on")
             p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "0", "KC_NEW_RESTORE_WAIT": "10"})
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)  # the session is back, but not with our prompt
             self.assertIn("kc-new: herdr's restore brought fg-probe-restored back", p.stdout)
+            self.assertIn("WARNING: your prompt was not sent", p.stdout)
             self.assertEqual(self.runs(w), [])
-            self.assertTrue(self.result(d)["unchanged"])
+            self.assertEqual((self.result(d)["unchanged"], self.result(d)["prompt_sent"]), (True, False))
+            old = self.ended(w, "fg-probe-long-ago", end="interrupted", ended_at=time.time() - 86400)
+            c.write_json(c.loop_file(old), dict(c.read_json(c.loop_file(old)), status="interrupted"))
+            self.request(w, caller, resume="fg-probe-long-ago", space="probes")
+            started = time.time()
+            p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "0", "KC_NEW_RESTORE_WAIT": "10"})
+            self.assertLess(time.time() - started, 8)  # a day-old interrupt waits for no restore
+            self.assertIn("(a herdr restart had ended it)", p.stdout)
 
     def test_a_restart_of_an_ended_window_is_refused_at_once_with_the_resume_request_to_send(self):
         with World() as w:
@@ -843,7 +851,7 @@ class Windows(unittest.TestCase):
             d = self.request(w, caller, restart="fg-probe-gone", prompt="carry on")
             self.assertEqual(self.run_kc_new(w).returncode, 1)
             self.assertEqual(self.result(d)["error"],
-                             'fg-probe-gone has ended (it is ended): bring it back with {"resume": "fg-probe-gone"}')
+                             'fg-probe-gone has ended: bring it back with {"resume": "fg-probe-gone"}')
             self.assertEqual(self.queued(w, sid), [])
 
     def take_lock_soon(self, w, sid, after=1.0):
@@ -912,6 +920,20 @@ class Windows(unittest.TestCase):
             self.assertEqual(self.run_kc_new(w).returncode, 1)
             self.assertEqual(self.result(d)["error"], "fg-probe-p's conversation is open in another claude; "
                                                       "it is running, there is nothing to resume")
+
+    def test_an_asker_with_a_branch_copy_is_itself_not_the_copy(self):
+        with World() as w:
+            asker = self.window(w, "fg-probe-parent")
+            c = self.cy_lib(w)
+            copy = "00000000-0000-4000-8000-000000000001"  # read before the asker's own launch file
+            c.write_json(c.loop_file(copy), {"id": copy, "name": "fg-probe-kid", "status": "ended", "end": "exit",
+                                             "conversations": [asker, copy], "cwd": str(w.home / "github")})
+            sid = self.ended(w, "fg-probe-other")
+            self.fg_request(w, asker, resume="fg-probe-other", space="probes")
+            p = self.run_kc_new(w)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn(f"CY_STARTED_BY={asker} ", self.runs(w)[-1])
+            self.assertIn(f"-r {sid} --token-of {asker}", self.runs(w)[-1])
 
     def test_each_resume_refusal_is_its_own(self):
         import os

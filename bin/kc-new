@@ -493,7 +493,7 @@ def asker(request: Path) -> dict:
         return {"name": job.name if job else "", "stella": bool(job and job.name == "stella" and job.template == "stella"),
                 "job": jid, "key": job.session_id if job else ""}
     sid = request.stem
-    l = next((l for l in cy().launches() if sid == l["id"] or sid in (l.get("conversations") or [])), None)
+    l = next((l for l in cy().launches() if sid == l["id"] or sid in cy().own_conversations(l)), None)
     if l:
         return {"name": l.get("name") or "", "stella": l.get("name") == "stella" and l.get("agent") == "stella",
                 "window": l, "key": l["id"]}
@@ -564,8 +564,8 @@ def window_restart(req: dict, l: dict, who: dict) -> tuple[bool, str, dict]:
     if l.get("name") == "stella":
         raise ValueError("stella is not restarted by this helper (run `stella restart`)")
     if l.get("status") != "live" and not cy().held(l["id"]):  # the follower restarts only a running window
-        raise ValueError(f"{l.get('name')} has ended (it is {l.get('status')}): bring it back with "
-                         f"{json.dumps({'resume': l.get('name')})}")
+        how = "" if l.get("status") == "ended" else f" ({l.get('status')})"
+        raise ValueError(f"{l.get('name')} has ended{how}: bring it back with {json.dumps({'resume': l.get('name')})}")
     prompt, token = req.get("prompt"), req.get("token")
     if prompt is not None and (not isinstance(prompt, str) or len(prompt) > MAX_PROMPT):
         raise ValueError(f"prompt must be a string of at most {MAX_PROMPT} characters")
@@ -677,12 +677,16 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
     name = l.get("name") or target
     if not windows_for(name):
         raise ValueError(f"{name} is not resumed through kc-new before the switch to cy windows (only fg-probe names are)")
-    if l.get("status") == "interrupted":  # herdr's own restore reruns the window's `cy -r`: give it its time first
+    recent = time.time() - (l.get("ended_at") or time.time()) < RESTORE_FOR
+    if l.get("status") == "interrupted" and recent:  # herdr's own restore reruns the window's `cy -r`: give it its time
         back = c.wait_for(lambda: c.held(l["id"]), float(os.environ.get("KC_NEW_RESTORE_WAIT", "30")))
         if back:
             fresh = next((x for x in c.launches() if x["id"] == l["id"]), l)
-            return True, f"kc-new: herdr's restore brought {name} back in {c.where(fresh)}; nothing was opened", {
-                "ok": True, "resumed": name, "id": l["id"], "by": "herdr", "unchanged": True}
+            sent = not (prompt and prompt.strip())  # herdr's restore carries no prompt of ours
+            line = f"kc-new: herdr's restore brought {name} back in {c.where(fresh)}; nothing was opened" + (
+                "" if sent else "; WARNING: your prompt was not sent: send it to the session as a message")
+            return sent, line, {"ok": sent, "resumed": name, "id": l["id"], "by": "herdr", "unchanged": True,
+                                "prompt_sent": sent}
     if c.live_row(c.own_conversations(l) or [l["id"]]):
         raise ValueError(f"{name}'s conversation is open in another claude; {nothing}")
     refuse_window_name(name, "a live session holds its name now")
@@ -694,6 +698,9 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
         raise ValueError(f"{name}'s folder {cwd or '(none recorded)'} no longer exists (a removed worktree?): "
                          f"make it again, then resume")
     claim = claim_resume(l["id"])
+    if c.held(l["id"]):  # its window started between the look above and the claim
+        claim.unlink(missing_ok=True)
+        raise ValueError(f"cy: {name} has just started in {c.where(l)}; {nothing}")
     args = ["-r", l["id"]]
     pf = None
     if prompt and prompt.strip():
@@ -724,6 +731,7 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
 
 
 CLAIM_FOR = 120  # seconds a resume holds its claim when its window has not taken the session's lock yet
+RESTORE_FOR = 600  # a herdr restart this recent may still be restoring the window itself
 
 
 def claim_resume(sid: str) -> Path:
