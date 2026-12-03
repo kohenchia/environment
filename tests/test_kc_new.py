@@ -14,6 +14,16 @@ from fakeworld import World  # noqa: E402
 BIN = Path(__file__).resolve().parent.parent / "bin/kc-new"
 
 
+def until(pred, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = pred()
+        if v:
+            return v
+        time.sleep(0.05)
+    return pred()
+
+
 class KcNew(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
@@ -832,7 +842,7 @@ class Windows(unittest.TestCase):
             d = self.request(w, caller, resume="fg-probe-restored", space="probes", prompt="carry on")
             p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "0", "KC_NEW_RESTORE_WAIT": "10"})
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)  # the session is back, but not with our prompt
-            self.assertIn("kc-new: herdr's restore brought fg-probe-restored back", p.stdout)
+            self.assertIn("kc-new: fg-probe-restored is live again in work / fg-probe-restored: herdr's restore brought it back", p.stdout)
             self.assertIn("WARNING: your prompt was not sent", p.stdout)
             self.assertEqual(self.runs(w), [])
             self.assertEqual((self.result(d)["unchanged"], self.result(d)["prompt_sent"]), (True, False))
@@ -844,23 +854,55 @@ class Windows(unittest.TestCase):
             self.assertLess(time.time() - started, 8)  # a day-old interrupt waits for no restore
             self.assertIn("(a herdr restart had ended it)", p.stdout)
 
+    def test_when_another_window_takes_the_session_first_kc_new_closes_its_own_and_says_the_prompt_was_not_sent(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            sid = self.ended(w, "fg-probe-raced", end="interrupted", ended_at=time.time() - 86400)  # a stale end time
+            self.take_lock_soon(w, sid, pane="w7:p77")  # herdr's restore, late, in a pane of its own
+            d = self.request(w, caller, resume="fg-probe-raced", space="probes", prompt="carry on")
+            p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "10"})
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("another window brought it back first (herdr's restore?)", p.stdout)
+            self.assertIn("WARNING: your prompt was not sent", p.stdout)
+            ours = self.runs(w)[-1].split()[3]
+            self.assertIn(f"herdr pane close {ours}", w.calls())
+            self.assertEqual((self.result(d)["ok"], self.result(d)["prompt_sent"]), (False, False))
+            self.assertEqual(list((w.home / ".local/state/kc-new/prompts").glob(f"{sid}-*")), [])
+            self.assertFalse((w.home / f".local/state/kc-new/resuming/{sid}").exists())
+
     def test_a_restart_of_an_ended_window_is_refused_at_once_with_the_resume_request_to_send(self):
         with World() as w:
             caller = w.job("caller", state="blocked", running=True)
             sid = self.ended(w, "fg-probe-gone")
             d = self.request(w, caller, restart="fg-probe-gone", prompt="carry on")
             self.assertEqual(self.run_kc_new(w).returncode, 1)
-            self.assertEqual(self.result(d)["error"],
-                             'fg-probe-gone has ended: bring it back with {"resume": "fg-probe-gone"}')
+            self.assertEqual(self.result(d)["error"], 'fg-probe-gone has ended: bring it back with '
+                                                      '{"resume": "fg-probe-gone", "prompt": "<your prompt>"}')
             self.assertEqual(self.queued(w, sid), [])
+            c = self.cy_lib(w)
+            orphan = self.ended(w, "fg-probe-orphan", end=None)
+            c.write_json(c.launch_file(orphan), {"status": "orphan", "end": "orphan"})  # its claude runs on, unwatched
+            self.request(w, caller, restart="fg-probe-orphan")
+            self.run_kc_new(w)
+            self.assertEqual(self.cy_lib(w).status_of(orphan, c.read_json(c.loop_file(orphan)),
+                                                      c.read_json(c.launch_file(orphan)))[0], "orphan")
+            self.assertNotIn("bring it back with", json.dumps(self.result(d)))
 
-    def take_lock_soon(self, w, sid, after=1.0):
-        """The window's loop taking the session's lock a moment after kc-new opened the window."""
+    def take_lock_soon(self, w, sid, pane=None):
+        """A window's loop starting the session: once kc-new has opened its window, the lock is taken and the launch
+        records its pid and pane: the pane kc-new opened, or `pane` for another window (herdr's restore)."""
         import fcntl
         import threading
-        f = open(self.cy_lib(w).lock_file(sid), "a")
+        c = self.cy_lib(w)
+        f = open(c.lock_file(sid), "a")
         self.locks.append(f)
-        threading.Timer(after, lambda: fcntl.flock(f, fcntl.LOCK_EX)).start()
+
+        def start():
+            opened = until(lambda: next((x.split()[3] for x in reversed(w.calls()) if x.startswith("herdr pane run")), None))
+            c.write_json(c.loop_file(sid), dict(c.read_json(c.loop_file(sid)), launched_pid=4242,
+                                                pane=pane or opened))
+            fcntl.flock(f, fcntl.LOCK_EX)
+        threading.Thread(target=start, daemon=True).start()
 
     def registry_row(self, w, conversation):
         """A live claude process running this conversation (Claude's own registry of live sessions)."""
@@ -898,6 +940,11 @@ class Windows(unittest.TestCase):
             self.assertEqual(self.run_kc_new(w).returncode, 1)
             self.assertEqual(self.result(d)["error"], f"fg-probe-wt's folder {w.home / 'github-wt/gone'} no longer exists "
                                                       "(a removed worktree?): make it again, then resume")
+            none = self.ended(w, "fg-probe-nocwd")
+            c.write_json(c.loop_file(none), {k: v for k, v in c.read_json(c.loop_file(none)).items() if k != "cwd"})
+            self.request(w, caller, resume="fg-probe-nocwd")
+            self.run_kc_new(w)
+            self.assertTrue(self.result(d)["error"].startswith("fg-probe-nocwd's folder (none recorded) no longer exists"))
             self.assertEqual(self.runs(w), [])
 
     def test_a_branch_copy_resumes_while_its_parent_runs_and_a_later_conversation_names_the_parent(self):

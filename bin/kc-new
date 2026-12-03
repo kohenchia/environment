@@ -83,7 +83,8 @@ switch has happened (`~/.local/state/cy/enabled`), and before it only for names 
     crashed, retired, or ended by a herdr restart) in a new window running `cy -r ID`: the same conversation, in its
     own folder. `space` defaults to the space its window was last in (made when missing), the optional prompt goes in
     a file as for a new session, and a session with no pin of its own takes the asker's (until the next `tok`). A
-    session a herdr restart ended is given herdr's own restore first. It takes no other field, and refuses a live
+    session a herdr restart ended in the last 10 minutes is given herdr's own restore first, and when another window
+    brings the session back first, the answer says so and that the prompt was not sent. It takes no other field, and refuses a live
     session, a window still waiting at its "⏎ resumes it here" line, a name that more than one `cy` session holds (it
     lists their ids), a name a live session holds now, a folder that no longer exists, a second resume while the first
     window is starting, and stella. It never touches a running session. A `restart` of an ended session is refused
@@ -563,9 +564,11 @@ def window_restart(req: dict, l: dict, who: dict) -> tuple[bool, str, dict]:
         raise ValueError('a restart request has only "restart", "prompt", "fresh", "token", "force" and "space"')
     if l.get("name") == "stella":
         raise ValueError("stella is not restarted by this helper (run `stella restart`)")
-    if l.get("status") != "live" and not cy().held(l["id"]):  # the follower restarts only a running window
+    ended = l.get("status") in ("ended", "crashed", "retired", "interrupted")  # not an orphan: its claude still runs
+    if ended and not cy().held(l["id"]):  # the follower restarts only a running window
         how = "" if l.get("status") == "ended" else f" ({l.get('status')})"
-        raise ValueError(f"{l.get('name')} has ended{how}: bring it back with {json.dumps({'resume': l.get('name')})}")
+        again = {"resume": l.get("name"), **({"prompt": "<your prompt>"} if req.get("prompt") else {})}
+        raise ValueError(f"{l.get('name')} has ended{how}: bring it back with {json.dumps(again)}")
     prompt, token = req.get("prompt"), req.get("token")
     if prompt is not None and (not isinstance(prompt, str) or len(prompt) > MAX_PROMPT):
         raise ValueError(f"prompt must be a string of at most {MAX_PROMPT} characters")
@@ -677,16 +680,6 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
     name = l.get("name") or target
     if not windows_for(name):
         raise ValueError(f"{name} is not resumed through kc-new before the switch to cy windows (only fg-probe names are)")
-    recent = time.time() - (l.get("ended_at") or time.time()) < RESTORE_FOR
-    if l.get("status") == "interrupted" and recent:  # herdr's own restore reruns the window's `cy -r`: give it its time
-        back = c.wait_for(lambda: c.held(l["id"]), float(os.environ.get("KC_NEW_RESTORE_WAIT", "30")))
-        if back:
-            fresh = next((x for x in c.launches() if x["id"] == l["id"]), l)
-            sent = not (prompt and prompt.strip())  # herdr's restore carries no prompt of ours
-            line = f"kc-new: herdr's restore brought {name} back in {c.where(fresh)}; nothing was opened" + (
-                "" if sent else "; WARNING: your prompt was not sent: send it to the session as a message")
-            return sent, line, {"ok": sent, "resumed": name, "id": l["id"], "by": "herdr", "unchanged": True,
-                                "prompt_sent": sent}
     if c.live_row(c.own_conversations(l) or [l["id"]]):
         raise ValueError(f"{name}'s conversation is open in another claude; {nothing}")
     refuse_window_name(name, "a live session holds its name now")
@@ -694,40 +687,68 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
     if not space:
         raise ValueError(f"{name} has no space of its own: give the request a space")
     cwd = l.get("cwd") or ""
-    if not Path(cwd).is_dir():  # `cy -r` would run it in ~ and record ~ as its folder from then on
+    if not cwd or not Path(cwd).is_dir():  # `cy -r` would run it in ~ and record ~ as its folder from then on
         raise ValueError(f"{name}'s folder {cwd or '(none recorded)'} no longer exists (a removed worktree?): "
                          f"make it again, then resume")
-    claim = claim_resume(l["id"])
-    if c.held(l["id"]):  # its window started between the look above and the claim
-        claim.unlink(missing_ok=True)
-        raise ValueError(f"cy: {name} has just started in {c.where(l)}; {nothing}")
-    args = ["-r", l["id"]]
-    pf = None
-    if prompt and prompt.strip():
-        prompts = home() / ".local/state/kc-new/prompts"
-        prompts.mkdir(parents=True, exist_ok=True)
-        pf = prompts / f"{l['id']}-{time.time_ns()}.txt"  # one per request: two resumes never share one
-        pf.write_text(prompt)
-        args += ["--prompt-file", str(pf)]
-    args += ["--token-of", who["key"]] if who.get("key") else []  # its own pin, else the asker's, as for a new session
+    claim, keep = claim_resume(l["id"]), False
     try:
-        made = space_id(space) is None
-        pane = place({"space": space, "name": name, "dir": cwd}, cy_command(*args, by=by(who)))
-    except RuntimeError:
-        if pf:
-            pf.unlink(missing_ok=True)  # no window will read it
-        claim.unlink(missing_ok=True)
-        raise
-    seen = c.wait_for(lambda: c.held(l["id"]), float(os.environ.get("KC_NEW_START_WAIT", "20")))
-    if seen:
-        claim.unlink(missing_ok=True)  # from now on its lock refuses a second resume; else the claim runs out by itself
-    was = {"crashed": " (it had crashed)", "retired": " (it had been retired)",
-           "interrupted": " (a herdr restart had ended it)"}.get(l.get("status") or "", "")
-    info = {"ok": True, "resumed": name, "id": l["id"], "space": space, "pane": pane, "was": l.get("status"),
-            "created_space": made, **({} if seen else {"warning": "the window is open; the session has not started yet"})}
-    line = f"kc-new: resumed {name}{was} in a window in space {space}" + (" (new)" if made else "") + (
-        "" if seen else "; WARNING: it has not started yet (look at the window; do not resume it again)")
-    return True, line, info
+        ended = l.get("ended_at")
+        if l.get("status") == "interrupted" and ended and time.time() - ended < RESTORE_FOR:
+            # herdr's own restore reruns the window's `cy -r` after a herdr restart: give it its time first
+            if c.wait_for(lambda: c.held(l["id"]), float(os.environ.get("KC_NEW_RESTORE_WAIT", "30"))):
+                return back_elsewhere(name, l["id"], prompt, "herdr's restore brought it back")
+        if c.held(l["id"]):  # its window started between the look above and the claim
+            return back_elsewhere(name, l["id"], prompt, "another window has just brought it back")
+        args = ["-r", l["id"]]
+        pf = None
+        if prompt and prompt.strip():
+            prompts = home() / ".local/state/kc-new/prompts"
+            prompts.mkdir(parents=True, exist_ok=True)
+            pf = prompts / f"{l['id']}-{time.time_ns()}.txt"  # one per request: two resumes never share one
+            pf.write_text(prompt)
+            args += ["--prompt-file", str(pf)]
+        args += ["--token-of", who["key"]] if who.get("key") else []  # its own pin, else the asker's, as for a new one
+        try:
+            made = space_id(space) is None
+            pane = place({"space": space, "name": name, "dir": cwd}, cy_command(*args, by=by(who)))
+        except RuntimeError:
+            if pf:
+                pf.unlink(missing_ok=True)  # no window will read it
+            raise
+        before = l.get("launched_pid")
+        now = c.wait_for(lambda: next((x for x in c.launches() if x["id"] == l["id"] and x.get("launched_pid")
+                                       and x.get("launched_pid") != before), None),
+                         float(os.environ.get("KC_NEW_START_WAIT", "20")))
+        if now and now.get("pane") and now["pane"] != pane:  # another window won (herdr's restore, or a hand-run `cy -r`)
+            run("herdr", "pane", "close", pane)  # ours: its `cy` found the session live and gave up
+            if pf:
+                pf.unlink(missing_ok=True)
+            return back_elsewhere(name, l["id"], prompt, "another window brought it back first (herdr's restore?)")
+        keep = not now  # a window that has not started yet keeps its claim, so a retry opens no second one
+        was = {"crashed": " (it had crashed)", "retired": " (it had been retired)",
+               "interrupted": " (a herdr restart had ended it)"}.get(l.get("status") or "", "")
+        info = {"ok": True, "resumed": name, "id": l["id"], "space": space, "pane": pane, "was": l.get("status"),
+                "created_space": made, **({} if now else {"warning": "the window is open; the session has not started yet"})}
+        line = f"kc-new: resumed {name}{was} in a window in space {space}" + (" (new)" if made else "") + (
+            "" if now else "; WARNING: it has not started yet (look at the window; do not resume it again)")
+        return True, line, info
+    finally:
+        if not keep:
+            claim.unlink(missing_ok=True)
+
+
+def back_elsewhere(name: str, sid: str, prompt, how: str) -> tuple[bool, str, dict]:
+    """The answer when the session came back in a window kc-new did not open: it runs, but without the request's prompt."""
+    fresh = next((x for x in cy().launches() if x["id"] == sid), {})
+    asked = bool(prompt and prompt.strip())
+    line = f"kc-new: {name} is live again in {cy().where(fresh)}: {how}; nothing else was opened"
+    info: dict = {"ok": not asked, "resumed": name, "id": sid, "unchanged": True}
+    if asked:
+        warning = (f"your prompt was not sent: send it to {name} as a message, or as "
+                   f'{{"restart": "{name}", "prompt": ...}} once it is idle')
+        line += f"; WARNING: {warning}"
+        info.update(prompt_sent=False, warning=warning)
+    return not asked, line, info
 
 
 CLAIM_FOR = 120  # seconds a resume holds its claim when its window has not taken the session's lock yet
