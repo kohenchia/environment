@@ -715,9 +715,11 @@ def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
             if pf:
                 pf.unlink(missing_ok=True)  # no window will read it
             raise
-        before = l.get("launched_pid")
-        now = c.wait_for(lambda: next((x for x in c.launches() if x["id"] == l["id"] and x.get("launched_pid")
-                                       and x.get("launched_pid") != before), None),
+        # The loop file, written only by the window's own loop: the follower's view on top of it in `launches()` still
+        # names the old window's pane until it catches up.
+        loop = lambda: c.read_json(c.loop_file(l["id"]), {})  # noqa: E731
+        before = loop().get("launched_pid")
+        now = c.wait_for(lambda: (lambda x: x if x.get("launched_pid") and x["launched_pid"] != before else None)(loop()),
                          float(os.environ.get("KC_NEW_START_WAIT", "20")))
         if now and now.get("pane") and now["pane"] != pane:  # another window won (herdr's restore, or a hand-run `cy -r`)
             run("herdr", "pane", "close", pane)  # ours: its `cy` found the session live and gave up

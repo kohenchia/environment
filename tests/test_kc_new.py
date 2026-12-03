@@ -916,11 +916,16 @@ class Windows(unittest.TestCase):
         with World() as w:
             caller = w.job("caller", state="blocked", running=True)
             sid = self.ended(w, "fg-probe-once")
+            c = self.cy_lib(w)  # the old window, as the follower last saw it and as its loop left it
+            c.write_json(c.launch_file(sid), {"space": "work", "window": "fg-probe-once", "pane": "w1:p-old",
+                                              "launched_pid": 1111})
+            c.write_json(c.loop_file(sid), dict(c.read_json(c.loop_file(sid)), pane="w1:p-old", launched_pid=1111))
             d = self.request(w, caller, resume="fg-probe-once", space="probes", prompt="go on")
             self.take_lock_soon(w, sid)
             p = w.run("kc-new", env={"CY_NO_FOLLOWER": "1", "KC_NEW_START_WAIT": "10"})
             self.assertEqual(p.stdout, "kc-new: resumed fg-probe-once in a window in space probes (new)\n", p.stderr)
             self.assertNotIn("warning", self.result(d))
+            self.assertFalse(any(x.startswith("herdr pane close") for x in w.calls()))  # its own window, not another
             self.assertFalse((w.home / f".local/state/kc-new/resuming/{sid}").exists())  # the lock guards it now
             slow = self.ended(w, "fg-probe-slow")
             self.request(w, caller, resume="fg-probe-slow", space="probes")
