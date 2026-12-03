@@ -705,6 +705,97 @@ class Windows(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn(f"-r {sid} --branch fg-probe-b2", self.runs(w)[-1])
 
+    def ended(self, w, name, space="work", started_at=None):
+        """A `cy` session whose window has ended: its loop file says so and nothing holds its lock."""
+        import uuid
+        c = self.cy_lib(w)
+        sid = str(uuid.uuid4())
+        c.write_json(c.loop_file(sid), {"id": sid, "name": name, "status": "ended", "end": "exit", "conversations": [sid],
+                                        "conversation": sid, "cwd": str(w.home / "github"),
+                                        "started_at": started_at or time.time()})
+        if space:
+            c.write_json(c.launch_file(sid), {"space": space, "window": name})
+        return sid
+
+    def test_resume_opens_the_ended_session_in_a_window_with_its_prompt_in_a_file(self):
+        with World() as w:
+            sid = self.ended(w, "fg-probe-back")
+            asker = self.window(w, "fg-probe-asker")
+            res = self.fg_request(w, asker, resume="fg-probe-back", space="probes",
+                                  prompt="pick it up again with $DOLLARS and `ticks`")
+            p = self.run_kc_new(w)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(len(p.stdout.splitlines()), 1, p.stdout)
+            self.assertTrue(p.stdout.startswith("kc-new: resumed fg-probe-back in a window in space probes"), p.stdout)
+            run = self.runs(w)[-1]
+            pf = w.home / f".local/state/kc-new/prompts/{sid}.txt"
+            self.assertIn(f"{BIN.with_name('cy')} -r {sid} --prompt-file {pf} --token-of {asker}", run)
+            self.assertEqual(pf.read_text(), "pick it up again with $DOLLARS and `ticks`")
+            self.assertTrue(any(c.startswith("herdr workspace create") and "--label probes" in c for c in w.calls()))
+            info = json.loads(res.read_text())
+            self.assertEqual((info["ok"], info["resumed"], info["id"], info["space"]), (True, "fg-probe-back", sid, "probes"))
+
+    def test_resume_without_a_space_goes_to_the_sessions_own_and_without_a_prompt_takes_no_file(self):
+        with World() as w:
+            sid = self.ended(w, "fg-probe-home", space="work")
+            w.pane("w1:p9", ws="w1", ws_label="work", tab_label="other")
+            caller = w.job("caller", state="blocked", running=True)
+            d = self.request(w, caller, resume=sid)  # by its id
+            p = self.run_kc_new(w)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            run = self.runs(w)[-1]
+            self.assertIn(f"-r {sid} --token-of {caller}-0000-4000-8000-000000000000", run)
+            self.assertNotIn("--prompt-file", run)
+            self.assertTrue(any(c.startswith("herdr tab create --workspace w1") for c in w.calls()), w.calls())
+            self.assertEqual(self.result(d)["space"], "work")
+            self.ended(w, "fg-probe-nowhere", space=None)
+            self.request(w, caller, resume="fg-probe-nowhere")
+            self.assertEqual(self.run_kc_new(w).returncode, 1)
+            self.assertEqual(self.result(d)["error"], "fg-probe-nowhere has no space of its own: give the request a space")
+
+    def test_resume_by_id_finds_the_session_and_not_a_branch_copy_that_lists_its_conversation(self):
+        with World() as w:
+            parent = self.ended(w, "fg-probe-par")
+            copy = self.ended(w, "fg-probe-copy")
+            c = self.cy_lib(w)
+            c.write_json(c.loop_file(copy), dict(c.read_json(c.loop_file(copy)), conversations=[parent, copy]))
+            caller = w.job("caller", state="blocked", running=True)
+            d = self.request(w, caller, resume=parent, space="probes")
+            p = self.run_kc_new(w)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((self.result(d)["id"], self.result(d)["resumed"]), (parent, "fg-probe-par"))
+
+    def test_resume_refuses_a_live_name_a_twin_stella_and_other_fields_and_opens_nothing(self):
+        with World() as w:
+            caller = w.job("caller", state="blocked", running=True)
+            live = self.window(w, "fg-probe-live")
+            self.ended(w, "fg-probe-twin", started_at=1)
+            self.ended(w, "fg-probe-twin", started_at=2)
+            gone = self.ended(w, "fg-probe-ok")
+            self.ended(w, "stella")
+            w.job("fg-probe-job", state="working", running=True)
+            self.ended(w, "fg-probe-job")
+            cases = [
+                ({"resume": "fg-probe-live"}, "cy: fg-probe-live is already live in "),
+                ({"resume": live}, "cy: fg-probe-live is already live in "),
+                ({"resume": "fg-probe-job"}, "a session called fg-probe-job already exists"),
+                ({"resume": "fg-probe-twin"}, "2 sessions are called fg-probe-twin; resume one by its id"),
+                ({"resume": "stella"}, "stella is not resumed by this helper (run `stella`)"),
+                ({"resume": "fg-probe-none"}, "fg-probe-none is not a session cy has started (`cy -r` alone lists them)"),
+                ({"resume": "fg-probe-ok", "to": "x"}, 'a resume request has only "resume", "space" and "prompt"'),
+                ({"resume": "fg-probe-ok", "space": "no/slash"}, "space must be 1-61 characters"),
+                ({"resume": "fg-probe-ok", "prompt": "x" * 20_001}, "prompt must be a string of at most 20000 characters"),
+                ({"resume": "Bad Name!"}, "resume must be the name or id of a session"),
+            ]
+            for req, error in cases:
+                d = self.request(w, caller, **req)
+                self.assertEqual(self.run_kc_new(w).returncode, 1, req)
+                self.assertTrue(self.result(d)["error"].startswith(error), (req, self.result(d)["error"]))
+            self.assertEqual(self.runs(w), [])
+            self.assertEqual(self.queued(w, live), [])
+            self.assertFalse(list((w.home / ".local/state/kc-new/prompts").glob("*")) if (w.home / ".local/state/kc-new/prompts").exists() else [])
+            self.assertTrue(self.cy_lib(w).read_json(self.cy_lib(w).loop_file(gone))["status"] == "ended")
+
     def test_a_plain_claude_is_refused_with_how_to_adopt_it(self):
         import os
         with World() as w:

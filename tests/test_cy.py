@@ -174,6 +174,14 @@ class Loop(unittest.TestCase):
             kid = w.loops()[0]["id"]
             self.assertEqual((w.home / "hook.log").read_text().splitlines(), [f"default {kid} asker-key"])
 
+    def test_a_resume_with_token_of_gives_the_hook_the_askers_key_once(self):
+        with World() as w:
+            self.hook(w, 'echo "$@" >> "$HOME/hook.log"\necho token=personal\n')
+            w.cy("-n", "probe-back", env={"FAKE_CLAUDE_EXIT": "0"})
+            sid = w.loops()[0]["id"]
+            w.cy("-r", "probe-back", "--token-of", "asker-key", env={"FAKE_CLAUDE_EXIT": "0"})
+            self.assertEqual((w.home / "hook.log").read_text().splitlines(), [f"default {sid}", f"default {sid} asker-key"])
+
     def test_a_branch_gives_the_hook_its_parent_once(self):
         with World() as w:
             self.hook(w, 'echo "$@" >> "$HOME/hook.log"\necho token=personal\n')

@@ -198,6 +198,7 @@ A session that is not a background job (a `cy` window, or a plain `claude`) writ
 | `rename`, `retire` | queued the same way. Only the session that started a window (its launch file's `started_by`) and Stella may retire it; the window closes once it has ended, and its conversation stays resumable with `cy -r NAME` |
 | `move` | moves the window's pane into the space; the follower follows the move |
 | `{"branch": NAME, "to": NEW, "space": S}` | opens a window in S running `cy -r NAME --branch NEW`: a copy of the conversation as a new session |
+| `{"resume": NAME or ID, "space": S, "prompt": P}` | brings back a session whose window has ended: opens a window in S (default: the session's own space) running `cy -r ID`, with the optional prompt in a file as for a new session and `--token-of <the asker>` (its own pin, else the asker's). Takes no other field. Refused for a session that is live, a name more than one `cy` session holds (give its id), a name a live session holds now, and `stella`; it never touches a running session |
 
 A queued request answers `queued`, naming the request's file; `cy-follow` writes its verdict beside it as
 `<request>.result.json` (`done`, `refused: …` or `dropped: …`), and `cag` shows it pending until then. Do not resend a

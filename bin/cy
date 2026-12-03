@@ -2,7 +2,8 @@
 """cy: run one Claude session in this window, and bring it back after a restart.
 
     cy [-n NAME] [--model M] [--effort E] [--agent A] [--token T] [--prompt-file F] [PROMPT]
-    cy -r NAME|ID [--branch NEW] [--token T] [PROMPT]     resume a session here (or a copy of it, with --branch)
+    cy -r NAME|ID [--branch NEW] [--token T] [--token-of KEY] [--prompt-file F] [PROMPT]
+                                                          resume a session here (or a copy of it, with --branch)
     cy restore                                            reopen the sessions a herdr restart ended
     cy --check                                            exit 0 if this file loads (the loop runs it before it updates)
 
@@ -1057,7 +1058,7 @@ def main(argv: list[str]) -> int:
             print(f"cy: {l.get('name')} was retired; resuming it")
         name = l.get("name") or (a.resume if NAME_RE.match(a.resume) else default_name())
         spec = {"key": l["id"], "id": l["id"], "name": name, "resume": conv,
-                "token": a.token,
+                "token": a.token, "parent": a.token_of,  # the hook: its own pin, else the asker's (kc-new's resume)
                 "model": a.model or last_model(recs) or l.get("model"), "effort": a.effort or l.get("effort"),
                 "agent": a.agent or l.get("agent"), "mode": last_mode(recs),
                 "prompt": rearm_text(conv, prompt), "prompt_file": a.prompt_file}

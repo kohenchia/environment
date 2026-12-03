@@ -79,6 +79,10 @@ switch has happened (`~/.local/state/cy/enabled`), and before it only for names 
   - `move` moves the window's pane; the follower follows it;
   - `{"branch": NAME, "to": NEW, "space": S}` opens a window in S running `cy -r NAME --branch NEW`, a copy of the
     conversation as a new session.
+  - `{"resume": NAME or ID, "space": S, "prompt": P}` brings back a session whose window has ended: a window in S
+    (default: the session's own space) running `cy -r ID`, the optional prompt in a file as for a new session, on the
+    session's own pin, else the asker's. It takes no other field, and refuses a live session, a name that more than one
+    `cy` session holds (give the id), a name a live session holds now, and stella. It never touches a running session.
 
 Who may retire a window: the session that started it (its launch file's `started_by`) and Stella. A request naming a
 session that is neither a background job nor a `cy` window (a plain `claude`) is refused with `cag adopt NAME`.
@@ -625,6 +629,66 @@ def branch_session(req: dict, who: dict) -> tuple[bool, str, dict]:
         "ok": True, "branched": l.get("name"), "to": new, "space": space, "pane": pane}
 
 
+def resume_session(req: dict, who: dict) -> tuple[bool, str, dict]:
+    """Bring back a `cy` session whose window has ended, in a new window running `cy -r <its id>`. Never a live session,
+    a name more than one session holds, or stella; the prompt goes in a file, like a new session's."""
+    if set(req) - {"resume", "space", "prompt"}:
+        raise ValueError('a resume request has only "resume", "space" and "prompt"')
+    target, space, prompt = req.get("resume"), req.get("space"), req.get("prompt")
+    if not isinstance(target, str) or not SESSION.match(target):
+        raise ValueError("resume must be the name or id of a session")
+    if space is not None and (not isinstance(space, str) or not SPACE.match(space)):
+        raise ValueError("space must be 1-61 characters: letters, digits, space, dot, dash, underscore, #")
+    if prompt is not None and (not isinstance(prompt, str) or len(prompt) > MAX_PROMPT):
+        raise ValueError(f"prompt must be a string of at most {MAX_PROMPT} characters")
+    c = cy()
+    ls = c.launches()
+    hits = [l for l in ls if target == l["id"]] or [l for l in ls if target in (l.get("conversations") or [])] \
+        or [l for l in ls if l.get("name") == target]  # by key first: a --branch copy lists its parent's conversation too
+    if target == "stella" or any(l.get("name") == "stella" or l.get("agent") == "stella" for l in hits):
+        raise ValueError("stella is not resumed by this helper (run `stella`)")
+    if not hits:
+        raise ValueError(plain_session(target) or f"{target} is not a session cy has started (`cy -r` alone lists them)")
+    nothing = "it is running, there is nothing to resume"
+    live = next((l for l in hits if l.get("status") == "live" or c.held(l["id"])), None)
+    if live:
+        raise ValueError(f"cy: {live.get('name')} is already live in {c.where(live)}; {nothing}")
+    if len(hits) > 1:
+        raise ValueError(f"{len(hits)} sessions are called {target}; resume one by its id ({', '.join(l['id'] for l in hits)})")
+    l = hits[0]
+    name = l.get("name") or target
+    if not windows_for(name):
+        raise ValueError(f"{name} is not resumed through kc-new before the switch to cy windows (only fg-probe names are)")
+    if c.live_row(l.get("conversations") or [l["id"]]):
+        raise ValueError(f"{name}'s conversation is open in another claude; {nothing}")
+    refuse_window_name(name, "a live session holds its name now")
+    space = space or l.get("space")
+    if not space:
+        raise ValueError(f"{name} has no space of its own: give the request a space")
+    args = ["-r", l["id"]]
+    pf = None
+    if prompt and prompt.strip():
+        prompts = home() / ".local/state/kc-new/prompts"
+        prompts.mkdir(parents=True, exist_ok=True)
+        pf = prompts / f"{l['id']}.txt"
+        pf.write_text(prompt)
+        args += ["--prompt-file", str(pf)]
+    args += ["--token-of", who["key"]] if who.get("key") else []  # its own pin, else the asker's, as for a new session
+    cwd = l.get("cwd") if l.get("cwd") and Path(l["cwd"]).is_dir() else str(home())
+    try:
+        pane = place({"space": space, "name": name, "dir": cwd}, cy_command(*args, by=by(who)))
+    except RuntimeError:
+        if pf:
+            pf.unlink(missing_ok=True)  # no window will read it
+        raise
+    seen = c.wait_for(lambda: c.held(l["id"]), float(os.environ.get("KC_NEW_START_WAIT", "20")))
+    info = {"ok": True, "resumed": name, "id": l["id"], "space": space, "pane": pane, "was": l.get("status"),
+            **({} if seen else {"warning": "the window is open; the session has not started yet"})}
+    line = f"kc-new: resumed {name} in a window in space {space}" + (
+        "" if seen else "; WARNING: it has not started yet (look at the window)")
+    return True, line, info
+
+
 def plain_session(name) -> str | None:
     """For a name that only a plain `claude` holds: the refusal, with how to bring it under cy."""
     try:
@@ -735,15 +799,18 @@ def handle(request: Path) -> tuple[bool, str]:
         loaded = json.loads(raw)
     except ValueError:
         loaded = None
-    kinds = [k for k in ("restart", "move", "rename", "retire", "doctor", "branch") if isinstance(loaded, dict) and k in loaded]
+    kinds = [k for k in ("restart", "move", "rename", "retire", "doctor", "branch", "resume")
+             if isinstance(loaded, dict) and k in loaded]
     if kinds:
         try:
             if len(kinds) > 1:
-                raise ValueError(f"a request is one of restart, move, rename, retire, branch or doctor, not {' and '.join(kinds)}")
+                raise ValueError(f"a request is one of restart, move, rename, retire, branch, resume or doctor, not {' and '.join(kinds)}")
             kind = kinds[0]
             l = window_of(loaded[kind]) if kind in ("restart", "move", "rename", "retire") else None
             if kind == "branch":
                 ok, line, info = branch_session(loaded, asker(request))
+            elif kind == "resume":
+                ok, line, info = resume_session(loaded, asker(request))
             elif l:
                 ok, line, info = {"restart": lambda: window_restart(loaded, l, asker(request)),
                                   "rename": lambda: window_rename(loaded, l, asker(request)),
