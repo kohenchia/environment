@@ -106,6 +106,14 @@ Every PR and ticket is a full link. When nothing is left for me, say so with one
 check and tells me the session can be closed: `✅ Nothing left for you: safe to close this session.` Nothing goes after
 the tables (or after that line).
 
+## Slack drafts: plain Markdown, no left border
+
+Whenever I ask for a draft of a Slack message or reply (Kohen, 2026-12-04), give it to me as plain Markdown lines in
+the reply body: never inside a blockquote (no `>` prefix, which renders a left border and gets copied), never indented,
+and with no label or commentary mixed into the text. Put one line of context above it and nothing below it, so I
+select the draft and paste it into Slack. Format it for Slack's composer as the `slack-format` skill says, when
+it is available.
+
 ## Secrets
 
 Secrets live in `~/.secrets`, one file per environment variable, named for that variable.
